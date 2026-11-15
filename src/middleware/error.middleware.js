@@ -1,6 +1,9 @@
 const env = require("../config/env");
 const ApiError = require("../utils/ApiError");
 
+// Stack traces / raw messages only when NODE_ENV is EXPLICITLY "development" (an unset variable must not leak them).
+const isDevExplicit = process.env.NODE_ENV === "development";
+
 const notFoundHandler = (req, res) => {
   res.status(404).json({
     success: false,
@@ -18,7 +21,7 @@ const errorHandler = (err, _req, res, _next) => {
     if (err.errors && err.errors.length > 0) {
       response.errors = err.errors;
     }
-    if (env.NODE_ENV === "development" && err.stack) {
+    if (isDevExplicit && err.stack) {
       response.stack = err.stack;
     }
     return res.status(err.statusCode).json(response);
@@ -35,7 +38,7 @@ const errorHandler = (err, _req, res, _next) => {
       message: "Validation failed",
       errors,
     };
-    if (env.NODE_ENV === "development" && err.stack) {
+    if (isDevExplicit && err.stack) {
       response.stack = err.stack;
     }
     return res.status(400).json(response);
@@ -47,7 +50,7 @@ const errorHandler = (err, _req, res, _next) => {
       success: false,
       message: "Invalid ID",
     };
-    if (env.NODE_ENV === "development" && err.stack) {
+    if (isDevExplicit && err.stack) {
       response.stack = err.stack;
     }
     return res.status(400).json(response);
@@ -60,7 +63,7 @@ const errorHandler = (err, _req, res, _next) => {
       success: false,
       message: `${field} already exists`,
     };
-    if (env.NODE_ENV === "development" && err.stack) {
+    if (isDevExplicit && err.stack) {
       response.stack = err.stack;
     }
     return res.status(409).json(response);
@@ -72,7 +75,7 @@ const errorHandler = (err, _req, res, _next) => {
       success: false,
       message: "Invalid or expired token",
     };
-    if (env.NODE_ENV === "development" && err.stack) {
+    if (isDevExplicit && err.stack) {
       response.stack = err.stack;
     }
     return res.status(401).json(response);
@@ -81,6 +84,11 @@ const errorHandler = (err, _req, res, _next) => {
   // Mongoose connection / server selection errors → 503
   if (
     err.name === "MongooseServerSelectionError" ||
+    err.name === "MongoServerSelectionError" ||
+    err.name === "MongoNetworkError" ||
+    err.name === "MongoNetworkTimeoutError" ||
+    err.name === "MongoNotConnectedError" ||
+    err.name === "MongoTopologyClosedError" ||
     err.name === "MongooseTimeoutError" ||
     (err.message && err.message.includes("buffering timed out"))
   ) {
@@ -88,10 +96,22 @@ const errorHandler = (err, _req, res, _next) => {
       success: false,
       message: "Service temporarily unavailable, please try again shortly",
     };
-    if (env.NODE_ENV === "development" && err.stack) {
+    if (isDevExplicit && err.stack) {
       response.stack = err.stack;
     }
     return res.status(503).json(response);
+  }
+
+  // Wrong-typed input (e.g. an array where a string is expected) surfaces as TypeError/RangeError or a Mongo
+  // BadValue deep inside handlers. When the request carried input, answer 400 instead of 500 (and log it).
+  const carriedInput =
+    (_req && _req.body && typeof _req.body === "object" && Object.keys(_req.body).length > 0) ||
+    (_req && _req.query && Object.keys(_req.query).length > 0) ||
+    (_req && _req.params && Object.keys(_req.params).length > 0);
+  const isBadValue = err && err.name === "MongoServerError" && [2, 9, 14, 16, 28, 52].includes(err.code);
+  if (carriedInput && (err instanceof TypeError || err instanceof RangeError || isBadValue)) {
+    console.warn("[invalid-input]", _req.method, _req.originalUrl && _req.originalUrl.split("?")[0], "-", err.message);
+    return res.status(400).json({ success: false, message: "Invalid request payload" });
   }
 
   // Unknown errors
@@ -103,7 +123,7 @@ const errorHandler = (err, _req, res, _next) => {
         ? "Internal server error"
         : err.message || "Internal server error",
   };
-  if (env.NODE_ENV === "development" && err.stack) {
+  if (isDevExplicit && err.stack) {
     response.stack = err.stack;
   }
   return res.status(500).json(response);

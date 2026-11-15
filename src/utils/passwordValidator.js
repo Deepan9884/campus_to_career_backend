@@ -126,6 +126,10 @@ function validatePasswordMiddleware(field = 'password') {
       return next(); // Let model validation handle required check
     }
 
+    if (typeof password !== 'string') {
+      return res.status(400).json({ success: false, message: 'Password must be a string' });
+    }
+
     const validation = validatePasswordStrength(password);
     
     if (!validation.valid) {
@@ -150,9 +154,9 @@ function validatePasswordMiddleware(field = 'password') {
  * @returns {Promise<boolean>}
  */
 async function isPasswordDifferent(newPassword, oldPasswordHash) {
-  const bcryptjs = require('bcryptjs');
+  const { verifyPassword } = require('./passwordHash');
   try {
-    const isSame = await bcryptjs.compare(newPassword, oldPasswordHash);
+    const isSame = await verifyPassword(newPassword, oldPasswordHash);
     return !isSame;
   } catch (err) {
     return true; // Assume different if comparison fails

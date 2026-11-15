@@ -204,6 +204,9 @@ Return ONLY a valid JSON object matching the requested schema.`;
 }
 
 const connectGithub = asyncHandler(async (req, res) => {
+  if (req.body.githubUsername !== undefined && typeof req.body.githubUsername !== "string") {
+    throw ApiError.badRequest("githubUsername must be a string");
+  }
   const trimmedUsername = (req.body.githubUsername || "").trim();
 
   if (!trimmedUsername) {
@@ -680,18 +683,16 @@ When building modern applications, reliability, performance, and clean modular c
   }).send(res);
 });
 
-function escapeRegex(str) {
-  return (str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 const getPortfolio = asyncHandler(async (req, res) => {
   const { username } = req.params;
   
-  const safeUsername = escapeRegex(username);
-  // Find user by githubUsername (case insensitive)
-  const user = await User.findOne({ 
-    githubUsername: { $regex: new RegExp(`^${safeUsername}$`, "i") } 
-  }).select("name githubUsername profile.targetRole profile.skills");
+  if (typeof username !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(username)) {
+    throw ApiError.notFound("Portfolio not found for this GitHub user");
+  }
+  // githubUsername is encrypted at rest: match on its keyed digest (case-insensitive).
+  const user = await User.findByGithubUsername(username).select(
+    "name githubUsername profile.targetRole profile.skills"
+  );
 
   if (!user) {
     throw ApiError.notFound("Portfolio not found for this GitHub user");

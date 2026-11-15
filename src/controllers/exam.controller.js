@@ -54,18 +54,53 @@ function detectCodeLanguage(code = "") {
  */
 async function recalculateExamRanks(examId) {
   try {
+    // Only ids + current rank are needed; write back just the ranks that changed, in one round trip.
     const submissions = await ExamSubmission.find({ examId })
       .sort({ totalScore: -1, durationSeconds: 1, submittedAt: 1 })
-      .exec();
-
-    let currentRank = 1;
-    for (let i = 0; i < submissions.length; i++) {
-      submissions[i].rank = currentRank++;
-      await submissions[i].save();
-    }
+      .select("_id rank")
+      .lean();
+    const ops = [];
+    submissions.forEach((sub, i) => {
+      if (sub.rank !== i + 1) ops.push({ updateOne: { filter: { _id: sub._id }, update: { $set: { rank: i + 1 } } } });
+    });
+    if (ops.length) await ExamSubmission.bulkWrite(ops, { ordered: false });
   } catch (err) {
     console.error("Error recalculating exam ranks:", err);
   }
+}
+
+// Submissions arrive in bursts at the end of an exam window. Re-ranking on every single
+// submit is O(N^2); instead coalesce per exam: at most one recalculation running and one
+// pending. Ranks are not disclosed at submission time, so a short delay is invisible.
+const rankRecalcJobs = new Map();
+function scheduleExamRankRecalc(examId, delayMs = 1500) {
+  const key = String(examId);
+  let job = rankRecalcJobs.get(key);
+  if (!job) {
+    job = { running: false, dirty: false, timer: null };
+    rankRecalcJobs.set(key, job);
+  }
+  if (job.running) {
+    job.dirty = true;
+    return;
+  }
+  if (job.timer) return;
+  job.timer = setTimeout(async () => {
+    job.timer = null;
+    job.running = true;
+    try {
+      await recalculateExamRanks(key);
+    } finally {
+      job.running = false;
+      if (job.dirty) {
+        job.dirty = false;
+        scheduleExamRankRecalc(key, delayMs);
+      } else {
+        rankRecalcJobs.delete(key);
+      }
+    }
+  }, delayMs);
+  if (job.timer.unref) job.timer.unref();
 }
 
 // ── ADMIN: CREATE EXAM ────────────────────────────────────────────────────────
@@ -375,13 +410,23 @@ const getAdminExamDetail = asyncHandler(async (req, res) => {
 });
 
 // ── ADMIN: DELETE EXAM ────────────────────────────────────────────────────────
+// Mentors may only manage exams they created; admins may manage any exam.
+function assertExamOwnerOrAdmin(exam, user) {
+  if (user?.role === "admin") return;
+  if (!exam.createdBy || exam.createdBy.toString() !== user._id.toString()) {
+    throw new ApiError(404, "Exam not found");
+  }
+}
+
 const deleteExam = asyncHandler(async (req, res) => {
   const { examId } = req.params;
 
-  const exam = await Exam.findByIdAndDelete(examId);
-  if (!exam) {
+  const existing = await Exam.findById(examId).select("createdBy").lean();
+  if (!existing) {
     throw new ApiError(404, "Exam not found");
   }
+  assertExamOwnerOrAdmin(existing, req.user);
+  const exam = await Exam.findByIdAndDelete(examId);
 
   // Also clean up submissions
   await ExamSubmission.deleteMany({ examId });
@@ -456,6 +501,7 @@ const stopExam = asyncHandler(async (req, res) => {
   if (!exam) {
     throw new ApiError(404, "Exam not found");
   }
+  assertExamOwnerOrAdmin(exam, req.user);
 
   exam.status = "stopped";
   exam.stoppedAt = new Date();
@@ -621,6 +667,7 @@ const getExamResults = asyncHandler(async (req, res) => {
   if (!exam) {
     throw new ApiError(404, "Exam not found");
   }
+  assertExamOwnerOrAdmin(exam, req.user);
 
   // Fetch all student submissions sorted by totalScore descending
   const submissions = await ExamSubmission.find({ examId })
@@ -715,6 +762,9 @@ const getExamResults = asyncHandler(async (req, res) => {
 // ── ADMIN: PARSE CODING PROBLEM FROM URL (LEETCODE / HACKERRANK / GFG) ───────
 const parseCodingLink = asyncHandler(async (req, res) => {
   const { urlOrTitle } = req.body;
+  if (typeof urlOrTitle !== "string") {
+    throw new ApiError(400, "urlOrTitle must be a string");
+  }
 
   if (!urlOrTitle) {
     throw new ApiError(400, "URL or problem title is required");
@@ -1673,10 +1723,14 @@ const submitStudentExam = asyncHandler(async (req, res) => {
     proctoringIntegrity = 100,
   } = req.body;
 
-  const exam = await Exam.findById(examId).lean();
+  if (!mongoose.Types.ObjectId.isValid(String(examId))) throw new ApiError(404, "Exam not found");
+  // Grading needs the sections, but not the (possibly thousands-long) candidate roster:
+  // membership is checked with an indexed query instead of loading and scanning the array.
+  const exam = await Exam.findById(examId).select("-assignedStudents").lean();
   if (!exam) {
     throw new ApiError(404, "Exam not found");
   }
+  exam.assignedStudents = (await Exam.exists({ _id: exam._id, assignedStudents: studentId })) ? [studentId] : [];
 
   // Check if exam is stopped or unpublished
   if (exam.status === "stopped" || (!exam.isPublished && exam.status !== "active")) {
@@ -1933,8 +1987,8 @@ const submitStudentExam = asyncHandler(async (req, res) => {
     { upsert: true, new: true }
   );
 
-  // Recalculate ranks asynchronously
-  recalculateExamRanks(examId);
+  // Recalculate ranks asynchronously (coalesced across a burst of submissions)
+  scheduleExamRankRecalc(examId);
 
   // CRITICAL: DO NOT DISCLOSE MARKS TO THE STUDENT AT SUBMISSION TIME!
   return res.status(200).json(
@@ -1958,10 +2012,29 @@ const submitStudentExam = asyncHandler(async (req, res) => {
 // Called by the exam client every ~30s while the test is open. Refreshes
 // updatedAt so the admin live-proctoring radar can distinguish candidates who
 // are writing RIGHT NOW from stale/abandoned in_progress sessions.
+// Students must be eligible for the exam (and it must exist) before any /student/:examId/* write or status read.
+async function assertStudentMayAccessExam(examId, user) {
+  if (!mongoose.Types.ObjectId.isValid(String(examId))) throw new ApiError(404, "Exam not found");
+  // Hot path (every heartbeat of every candidate): never load the question sections or
+  // the full candidate roster. Roster membership is checked with an indexed query and the
+  // returned doc carries only this student's id in assignedStudents (enough for the check).
+  const exam = await Exam.findById(examId).select("-sections -assignedStudents").lean();
+  if (!exam) throw new ApiError(404, "Exam not found");
+  const assigned = user?._id ? await Exam.exists({ _id: exam._id, assignedStudents: user._id }) : null;
+  exam.assignedStudents = assigned ? [user._id] : [];
+  const role = String(user?.role || "student").toLowerCase();
+  if (role === "student" && !isStudentAuthorizedForExam(exam, user._id, user)) {
+    throw new ApiError(403, "You are not assigned to this exam");
+  }
+  return exam;
+}
+
 const postExamHeartbeat = asyncHandler(async (req, res) => {
   const { examId } = req.params;
   const studentId = req.user._id;
   const { durationSeconds, violationsCount, violationDetails } = req.body || {};
+
+  const accessExam = await assertStudentMayAccessExam(examId, req.user);
 
   let sub = await ExamSubmission.findOne({ examId, userId: studentId });
   if (!sub) {
@@ -1970,7 +2043,7 @@ const postExamHeartbeat = asyncHandler(async (req, res) => {
     // this student is genuinely authorized to take the exam right now —
     // never for staff previews, blocked users, or closed windows.
     try {
-      const hbExam = await Exam.findById(examId).lean();
+      const hbExam = accessExam; // already loaded (light projection) by the access check
       const previewRole = String(req.user?.role || "student").toLowerCase();
       const hbUserBlock = await evaluateAndAutoUnblockUser(req.user);
       let windowOpen = true;
@@ -2162,10 +2235,7 @@ const reportStudentExamBlocked = asyncHandler(async (req, res) => {
     reason = "Exceeded maximum anti-cheat proctoring violations limit",
   } = req.body;
 
-  const exam = await Exam.findById(examId).lean();
-  if (!exam) {
-    throw new ApiError(404, "Exam not found");
-  }
+  const exam = await assertStudentMayAccessExam(examId, req.user);
 
   const user = await User.findById(studentId);
   if (user) {
@@ -2248,6 +2318,8 @@ const reportStudentExamBlocked = asyncHandler(async (req, res) => {
 const getStudentExamBlockStatus = asyncHandler(async (req, res) => {
   const { examId } = req.params;
   const studentId = req.user._id;
+
+  await assertStudentMayAccessExam(examId, req.user);
 
   const [userBlockStatus, sub, exam] = await Promise.all([
     evaluateAndAutoUnblockUser(studentId),

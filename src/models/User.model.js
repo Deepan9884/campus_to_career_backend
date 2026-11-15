@@ -4,9 +4,22 @@ const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 const env = require("../config/env");
 const { encrypt, decrypt, isEncrypted } = require("../services/encryption.service");
+const { hashPassword, verifyPassword, isPasswordHash } = require("../utils/passwordHash");
+
+/**
+ * Deterministic, keyed lookup digest for a GitHub username. The username itself
+ * is encrypted at rest (randomised ciphertext, not queryable), so the public
+ * portfolio lookup matches on this HMAC instead. Case-insensitive like GitHub.
+ */
+function githubUsernameLookupKey(username) {
+  const plain = String(username || "").trim().toLowerCase();
+  if (!plain) return "";
+  const secret = process.env.ENCRYPTION_KEY || env.JWT_SECRET || "";
+  return crypto.createHmac("sha256", `gh-lookup:${secret}`).update(plain).digest("hex");
+}
 
 // PII fields that should be encrypted at rest
-const ENCRYPTED_FIELDS = ["name", "profile.registerNumber", "profile.location", "githubUsername", "linkedinUrl", "bio"];
+const ENCRYPTED_FIELDS =["name", "profile.registerNumber", "profile.location", "profile.bio", "profile.githubUsername", "githubUsername", "linkedinUrl", "bio"];
 
 const userSchema = new mongoose.Schema(
   {
@@ -15,7 +28,11 @@ const userSchema = new mongoose.Schema(
       required: [true, "Name is required"],
       trim: true,
       minlength: [2, "Name must be at least 2 characters"],
-      maxlength: [50, "Name must be at most 50 characters"],
+      // ciphertext (query-update path encrypts before validators run) is longer than the plaintext limit
+      validate: {
+        validator: (v) => isEncrypted(v) || String(v || "").length <= 50,
+        message: "Name must be at most 50 characters",
+      },
     },
     email: {
       type: String,
@@ -71,6 +88,8 @@ const userSchema = new mongoose.Schema(
     ],
     targetRole: { type: String, default: "" },
     githubUsername: { type: String, default: "" },
+    // HMAC of the lower-cased username (githubUsername is encrypted; see githubUsernameLookupKey)
+    githubUsernameKey: { type: String, default: "", index: true, select: false },
     profile: {
       targetRole: { type: String },
       githubUsername: { type: String },
@@ -83,7 +102,14 @@ const userSchema = new mongoose.Schema(
       facultyMentor: { type: String, default: "" },
     },
     linkedinUrl: { type: String, default: "" },
-    bio: { type: String, maxlength: 500, default: "" },
+    bio: {
+      type: String,
+      default: "",
+      validate: {
+        validator: (v) => isEncrypted(v) || String(v || "").length <= 500,
+        message: "Bio must be at most 500 characters",
+      },
+    },
     isEmailVerified: { type: Boolean, default: false },
     emailVerificationToken: { type: String, select: false },
     emailVerificationExpires: { type: Date, select: false },
@@ -191,9 +217,10 @@ userSchema.pre("save", async function (next) {
       this.name = encrypt(this.name);
     }
 
-    // Encrypt githubUsername if modified
-    if (this.isModified("githubUsername") && this.githubUsername && !isEncrypted(this.githubUsername)) {
-      this.githubUsername = encrypt(this.githubUsername);
+    // Encrypt githubUsername if modified (and keep its lookup key in sync)
+    if (this.isModified("githubUsername") && !isEncrypted(this.githubUsername || "")) {
+      this.githubUsernameKey = githubUsernameLookupKey(this.githubUsername);
+      if (this.githubUsername) this.githubUsername = encrypt(this.githubUsername);
     }
 
     // Encrypt linkedinUrl if modified
@@ -211,6 +238,14 @@ userSchema.pre("save", async function (next) {
       this.profile.registerNumber = encrypt(this.profile.registerNumber);
     }
 
+    // Mirrored copies of bio / githubUsername inside profile.*
+    for (const f of ["profile.bio", "profile.githubUsername"]) {
+      const key = f.split(".")[1];
+      if (this.isModified(f) && this.profile?.[key] && !isEncrypted(this.profile[key])) {
+        this.profile[key] = encrypt(this.profile[key]);
+      }
+    }
+
     // Encrypt profile.location if modified
     if (this.isModified("profile.location") && this.profile?.location && !isEncrypted(this.profile.location)) {
       this.profile.location = encrypt(this.profile.location);
@@ -226,11 +261,10 @@ userSchema.pre("save", async function (next) {
 userSchema.pre("save", async function (next) {
   if (!this.isModified("password")) return next();
   // Prevent double-hashing if password was already hashed with bcrypt
-  if (typeof this.password === "string" && /^\$2[aby]\$\d{2}\$[./0-9A-Za-z]{53}$/.test(this.password)) {
+  if (isPasswordHash(this.password)) {
     return next();
   }
-  const salt = await bcryptjs.genSalt(10);
-  this.password = await bcryptjs.hash(this.password, salt);
+  this.password = await hashPassword(this.password);
   next();
 });
 
@@ -279,6 +313,31 @@ userSchema.pre("save", async function (next) {
   }
 });
 
+// Query-based updates (findOneAndUpdate / updateOne / updateMany) bypass the pre-save hook above,
+// so encrypt the same PII keys there too. Without this, PATCH /me and /users/me/profile stored plaintext.
+function encryptUpdateDoc(update) {
+  if (!update || typeof update !== "object") return;
+  const targets = [update, update.$set, update.$setOnInsert].filter((t) => t && typeof t === "object");
+  for (const t of targets) {
+    if (typeof t.githubUsername === "string" && !isEncrypted(t.githubUsername)) {
+      t.githubUsernameKey = githubUsernameLookupKey(t.githubUsername);
+    }
+    for (const key of ENCRYPTED_FIELDS) {
+      if (typeof t[key] === "string" && t[key] && !isEncrypted(t[key])) t[key] = encrypt(t[key]);
+    }
+  }
+}
+for (const op of ["findOneAndUpdate", "updateOne", "updateMany"]) {
+  userSchema.pre(op, function (next) {
+    try {
+      encryptUpdateDoc(this.getUpdate());
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
+}
+
 // Safe helper to decrypt a single user document's PII fields without crashing
 function safeDecryptUserDoc(doc) {
   if (!doc) return;
@@ -305,6 +364,12 @@ function safeDecryptUserDoc(doc) {
     if (doc.profile?.registerNumber && isEncrypted(doc.profile.registerNumber)) {
       const dec = decrypt(doc.profile.registerNumber);
       doc.profile.registerNumber = isEncrypted(dec) ? "" : dec;
+    }
+    for (const key of ["bio", "githubUsername"]) {
+      if (doc.profile?.[key] && isEncrypted(doc.profile[key])) {
+        const dec = decrypt(doc.profile[key]);
+        doc.profile[key] = isEncrypted(dec) ? "" : dec;
+      }
     }
     if (doc.profile?.location && isEncrypted(doc.profile.location)) {
       const dec = decrypt(doc.profile.location);
@@ -348,7 +413,7 @@ userSchema.post("init", function (doc) {
 
 // Instance method: Compare password
 userSchema.methods.comparePassword = async function (candidatePassword) {
-  return bcryptjs.compare(candidatePassword, this.password);
+  return verifyPassword(candidatePassword, this.password);
 };
 
 // Instance method: Generate access token
@@ -369,6 +434,35 @@ userSchema.methods.generateRefreshToken = function () {
 };
 
 // Static method: Find by email
+userSchema.statics.githubUsernameLookupKey = githubUsernameLookupKey;
+
+/** Find the user owning a GitHub username (encrypted at rest; matched via the keyed digest). */
+userSchema.statics.findByGithubUsername = function (username, projection) {
+  const key = githubUsernameLookupKey(username);
+  if (!key) return this.findOne({ _id: null });
+  const legacyPlain = new RegExp(`^${String(username).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+  return this.findOne({ $or: [{ githubUsernameKey: key }, { githubUsername: legacyPlain }] }, projection);
+};
+
+/** One-off backfill of githubUsernameKey for rows written before the key existed. */
+userSchema.statics.backfillGithubUsernameKeys = async function () {
+  const cursor = this.collection.find(
+    { githubUsername: { $nin: [null, ""] }, $or: [{ githubUsernameKey: { $exists: false } }, { githubUsernameKey: "" }] },
+    { projection: { githubUsername: 1 } },
+  );
+  let n = 0;
+  for await (const row of cursor) {
+    let plain = row.githubUsername;
+    if (isEncrypted(plain)) {
+      try { plain = decrypt(plain); } catch { continue; }
+      if (isEncrypted(plain)) continue; // undecryptable with current keys
+    }
+    await this.collection.updateOne({ _id: row._id }, { $set: { githubUsernameKey: githubUsernameLookupKey(plain) } });
+    n++;
+  }
+  return n;
+};
+
 userSchema.statics.findByEmail = function (email) {
   return this.findOne({ email: email.toLowerCase().trim() });
 };

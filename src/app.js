@@ -65,12 +65,12 @@ app.use(
 
 // --- CORS
 const getAllowedOrigins = () => {
-  const allowed = new Set([
-    "http://localhost:5173",
-    "http://localhost:8080",
-    "http://localhost:8081",
-    "http://localhost:3000",
-  ]);
+  // Localhost origins are for local development only; production allows exactly the configured client URLs.
+  const allowed = new Set(
+    env.NODE_ENV === "production"
+      ? []
+      : ["http://localhost:5173", "http://localhost:8080", "http://localhost:8081", "http://localhost:3000"],
+  );
 
   if (env.CLIENT_URL) {
     env.CLIENT_URL.split(",").forEach((url) => {
@@ -91,7 +91,6 @@ const getAllowedOrigins = () => {
 
 const allowedOriginsList = getAllowedOrigins();
 
-const vercelDomainRegex = /^https:\/\/[a-zA-Z0-9_-]+\.vercel\.app$/;
 
 app.use(
   cors({
@@ -99,10 +98,7 @@ app.use(
       // Allow requests with no origin (like mobile apps, curl, server-to-server)
       if (!origin) return callback(null, true);
       const normalizedOrigin = origin.replace(/\/$/, "");
-      if (
-        allowedOriginsList.includes(normalizedOrigin) ||
-        vercelDomainRegex.test(normalizedOrigin)
-      ) {
+      if (allowedOriginsList.includes(normalizedOrigin)) {
         return callback(null, true);
       }
       
@@ -114,7 +110,8 @@ app.use(
         }
       }
       
-      return callback(new Error(`CORS policy does not allow access from origin ${origin}`));
+      // Not allowed: omit CORS headers (browser blocks it) instead of raising a 500.
+      return callback(null, false);
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -122,12 +119,22 @@ app.use(
   }),
 );
 
-// --- Trust proxy for rate limiting (1 hop for production safety, true for test compatibility)
-app.set("trust proxy", env.NODE_ENV === "test" ? true : 1);
+// --- Trust proxy for rate limiting: configured hop count / trusted list (TRUST_PROXY,
+// default 1). Login limiting is additionally keyed per account, so a spoofed
+// X-Forwarded-For cannot be used to brute-force a single account.
+app.set("trust proxy", env.NODE_ENV === "test" ? true : env.TRUST_PROXY);
 
 // --- Request logging (skip in test)
 if (env.NODE_ENV !== "test") {
-  app.use(morgan(env.NODE_ENV === "production" ? "combined" : "dev"));
+  // Never write query-string tokens (SSE) to the access log.
+  morgan.token("safe-url", (req) => String(req.originalUrl || req.url).replace(/([?&](?:token|ticket|access_token)=)[^&]*/gi, "$1[redacted]"));
+  app.use(
+    morgan(
+      env.NODE_ENV === "production"
+        ? ':remote-addr - :remote-user [:date[clf]] ":method :safe-url HTTP/:http-version" :status :res[content-length] ":referrer" ":user-agent"'
+        : ":method :safe-url :status :response-time ms - :res[content-length]",
+    ),
+  );
 }
 
 // --- Body parsing

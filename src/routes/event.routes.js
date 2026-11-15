@@ -18,11 +18,12 @@ const {
   getEventCertificate,
 } = require("../controllers/event.controller");
 
+const { stripHtmlBody } = require("../middleware/stripHtml.middleware");
 const router = Router();
 
 router.use(verifyJWT);
 
-router.post("/", eventMulter.single("certificate"), createEventValidators, validate, createEvent);
+router.post("/", eventMulter.single("certificate"), stripHtmlBody(["eventName", "organizer", "description", "location", "teamName", "role"]), createEventValidators, validate, createEvent);
 router.get("/", getUserEvents);
 router.get("/stats", getEventStats);
 router.get("/analytics", getEventAnalytics);
@@ -31,7 +32,7 @@ router.get("/portfolio", getEventPortfolio);
 router.get("/portfolio/:userId", getEventPortfolio);
 router.get("/:id", getEventById);
 router.get("/:id/certificate", getEventCertificate);
-router.patch("/:id", eventMulter.single("certificate"), updateEventValidators, validate, updateEvent);
+router.patch("/:id", eventMulter.single("certificate"), stripHtmlBody(["eventName", "organizer", "description", "location", "teamName", "role"]), updateEventValidators, validate, updateEvent);
 router.delete("/:id", deleteEvent);
 
 // AI endpoints

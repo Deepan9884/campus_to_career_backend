@@ -22,6 +22,7 @@ const notificationSchema = new mongoose.Schema(
         "proctoring_blocked",
         "proctoring_unblocked",
         "proctoring_violation",
+        "exam_assigned",
       ],
       required: true,
     },

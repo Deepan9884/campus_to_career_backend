@@ -15,9 +15,18 @@ connection.on("error", () => {
   // Suppress uncaught Redis connection error logs when Redis is not running
 });
 
+// Retry policy for background jobs: transient failures (AI/GitHub/DB blips) are retried
+// with exponential backoff; finished jobs are trimmed so Redis memory stays bounded.
+const defaultJobOptions = {
+  attempts: 3,
+  backoff: { type: "exponential", delay: 2000 },
+  removeOnComplete: { count: 1000, age: 24 * 3600 },
+  removeOnFail: { count: 5000, age: 7 * 24 * 3600 },
+};
+
 // Create Queues
-const resumeQueue = new Queue("resume-analysis", { connection });
-const githubQueue = new Queue("github-analysis", { connection });
+const resumeQueue = new Queue("resume-analysis", { connection, defaultJobOptions });
+const githubQueue = new Queue("github-analysis", { connection, defaultJobOptions });
 
 // In-Memory Concurrency Pool for seamless multi-user background tasks when Redis is offline
 class InMemoryQueuePool {
@@ -96,10 +105,20 @@ async function enqueueJob(queueName, jobName, data) {
   throw new Error(`Queue ${queueName} not found`);
 }
 
+/** Close queues and the shared Redis connection (graceful shutdown). Never throws. */
+async function closeQueues() {
+  await Promise.allSettled([resumeQueue.close(), githubQueue.close()]);
+  try {
+    connection.disconnect();
+  } catch {}
+}
+
 module.exports = {
   connection,
   resumeQueue,
   githubQueue,
   enqueueJob,
   memoryPool,
+  defaultJobOptions,
+  closeQueues,
 };

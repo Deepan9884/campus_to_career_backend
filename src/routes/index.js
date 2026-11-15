@@ -20,6 +20,7 @@ const proctoringRoutes = require("./proctoring.routes");
 const superDreamRoutes = require("./superDream.routes");
 const examRoutes = require("./exam.routes");
 const foreignLanguageRoutes = require("./foreignLanguage.routes");
+const driveRoutes = require("./drive.routes");
 
 const router = Router();
 
@@ -87,5 +88,8 @@ router.use("/exams", examRoutes);
 
 // Foreign Language Routes
 router.use("/foreign-language", foreignLanguageRoutes);
+
+// Placement drives (eligibility-checked one-click registration)
+router.use("/drives", driveRoutes);
 
 module.exports = router;

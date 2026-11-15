@@ -2,6 +2,10 @@ const User = require("../models/User.model");
 const asyncHandler = require("../utils/asyncHandler");
 const ApiError = require("../utils/ApiError");
 const ApiResponse = require("../utils/ApiResponse");
+const { encrypt, isEncrypted } = require("../services/encryption.service");
+
+// Same PII set the User model encrypts in its pre-save hook; update paths that skip save() must encrypt too.
+const ENCRYPTED_UPDATE_KEYS = ["name", "githubUsername", "linkedinUrl", "bio", "profile.registerNumber", "profile.location"];
 
 const updateProfile = asyncHandler(async (req, res) => {
   const update = {};
@@ -38,6 +42,10 @@ const updateProfile = asyncHandler(async (req, res) => {
         }
       }
     }
+  }
+
+  for (const k of ENCRYPTED_UPDATE_KEYS) {
+    if (typeof update[k] === "string" && update[k] && !isEncrypted(update[k])) update[k] = encrypt(update[k]);
   }
 
   // If there's nothing to update, just return the current user

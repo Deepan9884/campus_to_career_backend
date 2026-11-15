@@ -33,9 +33,9 @@ async function processResumeAnalysis(data) {
     });
 
     const fallbackData = getDefaultResumeAnalysis(targetRole, extractedText);
-    let analysis = (result.success && typeof result.data === "object" && result.data)
-      ? result.data
-      : fallbackData;
+    // Heuristic-engine output is labelled "fallback": it must never be presented as an AI evaluation.
+    const usedAi = Boolean(result.success && typeof result.data === "object" && result.data && !aiService.isHeuristicResult(result));
+    let analysis = usedAi ? result.data : fallbackData;
 
     // Self-healing: if AI returned empty arrays for projects/internships/events but candidate resume contains them, augment from heuristic parsing
     if ((!Array.isArray(analysis.projects) || analysis.projects.length === 0) && Array.isArray(fallbackData.projects) && fallbackData.projects.length > 0) {
@@ -94,6 +94,7 @@ async function processResumeAnalysis(data) {
     resume.eventsAndCompetitions = Array.isArray(analysis.eventsAndCompetitions) ? analysis.eventsAndCompetitions : [];
     resume.scoreBreakdown = analysis.scoreBreakdown || fallbackData.scoreBreakdown;
     resume.recommendations = analysis.recommendations || fallbackData.recommendations;
+    resume.analysisMode = usedAi ? "ai" : "fallback";
     resume.status = "completed";
     resume.errorMessage = null;
     await resume.save();
@@ -146,6 +147,7 @@ async function processResumeAnalysis(data) {
     resume.improvements = fallbackData.improvements;
     resume.summary = fallbackData.summary;
     resume.inferredTargetRole = targetRole || fallbackData.inferredTargetRole;
+    resume.analysisMode = "fallback";
     resume.internships = Array.isArray(fallbackData.internships) ? fallbackData.internships : [];
     resume.projects = Array.isArray(fallbackData.projects) ? fallbackData.projects : [];
     resume.eventsAndCompetitions = Array.isArray(fallbackData.eventsAndCompetitions) ? fallbackData.eventsAndCompetitions : [];

@@ -101,35 +101,165 @@ function releaseExecutionSlot() {
  * Prevents spawned processes from accessing sensitive server secrets (MONGODB_URI, JWT_SECRET, etc.)
  * while providing necessary OS-level runtime variables for Windows and Linux.
  */
+// Environment for compilers and user programs: an ALLOWLIST of what toolchains need to run.
+// (A denylist of known secret names leaked every secret added later, e.g. ADMIN_BOOTSTRAP_*,
+// REDIS_URL credentials or ENCRYPTION_KEY_V0.)
+const SUBPROCESS_ENV_ALLOW = new Set(
+  [
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+    "OS", "LANG", "LC_ALL", "JAVA_HOME",
+  ].map((k) => k.toUpperCase()),
+);
+
+// ── Native-code containment ────────────────────────────────────────────────
+// C/C++ submissions are compiled with this header force-included (-include). It pulls in the
+// standard library first and then POISONS file, process, environment, network and inline-asm
+// identifiers: any later use in student code is a compile error. Unlike substring scanning this
+// holds against macro token-pasting, line splicing and header aliasing. Generic names that
+// students legitimately use (open, close, connect, read, remove, std::list::remove) are not
+// poisoned; their dangerous headers are rejected by the source scan instead.
+const CPP_GUARD_HEADER = `// Campus to Career code-runner guard (force-included).
+#pragma GCC system_header
+#if defined(__has_include)
+#  if __has_include(<bits/stdc++.h>)
+#    include <bits/stdc++.h>
+#  endif
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#pragma GCC poison fopen fopen64 freopen fdopen _wfopen _wfreopen _fsopen _wfsopen open64 openat _open _wopen _sopen _wsopen creat _creat CreateFileA CreateFileW CreateFile2 OpenFile
+#pragma GCC poison ifstream ofstream fstream wifstream wofstream wfstream filebuf wfilebuf basic_ifstream basic_ofstream basic_fstream basic_filebuf
+#pragma GCC poison opendir readdir FindFirstFileA FindFirstFileW _findfirst _wfindfirst
+#pragma GCC poison unlink _unlink rmdir _rmdir rename _wrename _wremove DeleteFileA DeleteFileW RemoveDirectoryA RemoveDirectoryW MoveFileA MoveFileW MoveFileExA MoveFileExW
+#pragma GCC poison system _wsystem popen _popen _wpopen fork vfork execl execle execlp execv execve execvp execvpe _execl _execv _execvp _spawnl _spawnv _spawnvp posix_spawn CreateProcessA CreateProcessW ShellExecuteA ShellExecuteW ShellExecuteExA ShellExecuteExW WinExec
+#pragma GCC poison getenv _wgetenv getenv_s _wgetenv_s _dupenv_s _wdupenv_s secure_getenv environ _environ _wenviron GetEnvironmentVariableA GetEnvironmentVariableW GetEnvironmentStringsA GetEnvironmentStringsW
+#pragma GCC poison socket WSAStartup WSASocketA WSASocketW WSAConnect gethostbyname getaddrinfo
+#pragma GCC poison LoadLibraryA LoadLibraryW LoadLibraryExA LoadLibraryExW GetProcAddress dlopen dlsym syscall ptrace
+#pragma GCC poison asm __asm __asm__
+`;
+
+// ── Process-tree timeouts ──────────────────────────────────────────────────
+// spawn()'s own `timeout` kills only the direct child. Launcher shims (Oracle's javapath
+// java.exe, the Windows py/python launchers) start the real runtime as a GRANDCHILD that keeps
+// the output pipes open, so an infinite loop was never stopped and the request hung. Kill the
+// whole tree instead: taskkill /T on Windows, the process group (spawned detached) elsewhere.
+const IS_WIN = globalThis.process.platform === "win32";
+function killTree(child) {
+  if (!child || child.__treeKilled) return;
+  child.__treeKilled = true;
+  try {
+    if (IS_WIN) {
+      require("child_process").spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } else {
+      globalThis.process.kill(-child.pid, "SIGKILL");
+    }
+  } catch {
+    try { child.kill("SIGKILL"); } catch {}
+  }
+}
+/**
+ * spawn() a just-built executable. On Windows a freshly linked .exe can be briefly locked
+ * (antivirus scan / linker handle), and CreateProcess then fails synchronously with
+ * "spawn UNKNOWN"/EBUSY/EACCES. Retry for a short bounded window instead of surfacing a 500.
+ */
+async function spawnFreshBinary(cmd, args, options, attempts = 20) {
+  for (let i = 1; ; i++) {
+    try {
+      return spawn(cmd, args, options);
+    } catch (err) {
+      const transient = ["UNKNOWN", "EBUSY", "EACCES", "ETXTBSY", "EPERM"].includes(err && err.code);
+      if (!transient || i >= attempts) throw err;
+      await new Promise((r) => setTimeout(r, 50 * i));
+    }
+  }
+}
+
+function armWatchdog(child, ms = EXECUTION_TIMEOUT_MS) {
+  if (!child) return;
+  const timer = setTimeout(() => killTree(child), ms);
+  child.once("close", () => clearTimeout(timer));
+  child.once("error", () => clearTimeout(timer));
+}
+
+// The guard pulls in the whole standard library, which costs ~3 s per compile. Precompile it once
+// per process (g++ automatically uses "<header>.gch" next to an -include'd header when flags
+// match). Falls back to a per-submission plain header if the PCH cannot be built.
+let cppGuardPch = null; // Promise<string|null> → path of the shared guard header with a .gch beside it
+function buildCppGuardPch() {
+  if (cppGuardPch) return cppGuardPch;
+  cppGuardPch = (async () => {
+    try {
+      const dir = path.join(os.tmpdir(), `c2c-cpp-guard-${crypto.createHash("sha256").update(CPP_GUARD_HEADER).digest("hex").slice(0, 12)}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const header = path.join(dir, "c2c_guard.h");
+      if (!fs.existsSync(header)) fs.writeFileSync(header, CPP_GUARD_HEADER, { encoding: "utf8", mode: 0o644 });
+      if (fs.existsSync(`${header}.gch`)) return header;
+      const ok = await new Promise((resolve) => {
+        execFile("g++", ["-O2", "-x", "c++-header", header, "-o", `${header}.gch`], { cwd: dir, env: getSafeSubprocessEnv(), timeout: 120000 }, (err) => resolve(!err));
+      });
+      return ok ? header : null;
+    } catch {
+      return null;
+    }
+  })();
+  return cppGuardPch;
+}
+async function getCppGuardHeaderPath(tempDir) {
+  const shared = await buildCppGuardPch();
+  if (shared) return shared;
+  const local = path.join(tempDir, "c2c_guard.h");
+  fs.writeFileSync(local, CPP_GUARD_HEADER, { encoding: "utf8", mode: 0o600 });
+  return local;
+}
+
+/** Turn g++'s "attempt to use poisoned 'x'" into a message a student understands. */
+function explainPoisonedIdentifier(stderr = "") {
+  const m = /attempt to use poisoned "?'?([A-Za-z_][A-Za-z0-9_]*)/.exec(stderr);
+  if (!m) return stderr;
+  return `${stderr}\nNote: '${m[1]}' is a restricted operation in the code runner (files, processes, environment, network and inline assembly are not available). Read input from stdin and write output to stdout.`;
+}
+
+// On Linux, run native programs inside bubblewrap when it is installed: no network, read-only
+// system dirs, private /tmp, only the submission's own directory writable. (Windows dev hosts
+// rely on the compile-time guard and source checks above.)
+let bwrapAvailable = null;
+function sandboxedCommand(cmd, args, workDir) {
+  if (process.platform !== "linux") return { cmd, args, cwd: workDir };
+  if (bwrapAvailable === null) {
+    try {
+      require("child_process").execFileSync("bwrap", ["--version"], { stdio: "ignore", timeout: 2000 });
+      bwrapAvailable = true;
+    } catch {
+      bwrapAvailable = false;
+    }
+  }
+  if (!bwrapAvailable) return { cmd, args, cwd: workDir };
+  const ro = ["/usr", "/bin", "/lib", "/lib64", "/etc/alternatives", "/etc/java-17-openjdk", "/etc/java-21-openjdk"]
+    .filter((p) => fs.existsSync(p))
+    .flatMap((p) => ["--ro-bind", p, p]);
+  return {
+    cmd: "bwrap",
+    args: [...ro, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", workDir, "/sandbox", "--chdir", "/sandbox",
+      "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", cmd, ...args],
+    cwd: workDir,
+  };
+}
+
 function getSafeSubprocessEnv() {
-  const baseEnv = {
-    ...process.env,
+  const baseEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (SUBPROCESS_ENV_ALLOW.has(k.toUpperCase())) baseEnv[k] = v;
+  }
+  return {
+    ...baseEnv,
     NODE_ENV: "production",
     LANG: "en_US.UTF-8",
     PYTHONUNBUFFERED: "1",
     PYTHONIOENCODING: "utf-8",
   };
-  // Explicitly nullify access to all process secrets
-  const secrets = [
-    "MONGODB_URI",
-    "JWT_SECRET",
-    "JWT_REFRESH_SECRET",
-    "GEMINI_API_KEY",
-    "GEMINI_API_KEYS",
-    "GITHUB_TOKEN",
-    "RESET_TOKEN_SECRET",
-    "SMTP_PASS",
-    "SMTP_USER",
-    "SMTP_HOST",
-    "ENCRYPTION_KEY",
-    "RESEND_API_KEY",
-    "BREVO_API_KEY",
-    "NVIDIA_API_KEY",
-  ];
-  for (const s of secrets) {
-    baseEnv[s] = "";
-  }
-  return baseEnv;
 }
 
 /**
@@ -176,6 +306,8 @@ function isSyntaxOrCompileError(stderr = "", lang = "") {
   const JS_RUNTIME_ERRORS = ["referenceerror:", "rangeerror:", "urierror:"];
   if (normalizedLang.includes("javascript") || normalizedLang.includes("typescript") || normalizedLang === "js") {
     if (JS_RUNTIME_ERRORS.some((e) => lower.includes(e))) return false;
+    // A thrown Error/TypeError/... without a SyntaxError is a runtime failure, not a compile error.
+    if (/(Error|TypeError|EvalError):/.test(stderr) && !lower.includes("syntaxerror")) return false;
   }
 
   // True compile / syntax errors (all languages)
@@ -203,7 +335,7 @@ function isSyntaxOrCompileError(stderr = "", lang = "") {
 
   // For C/C++/Java: any "error:" line from the compiler is a compile error
   if (
-    normalizedLang.includes("java") ||
+    (normalizedLang.includes("java") && !normalizedLang.includes("javascript")) ||
     normalizedLang.includes("cpp") ||
     normalizedLang.includes("c++") ||
     normalizedLang === "c"
@@ -540,8 +672,18 @@ function parseJsonSafely(raw) {
  * Static Security Analysis: Checks candidate code for dangerous system calls,
  * file system modifications, socket creation, or process spawning.
  */
-function checkCodeSecurity(code = "", language = "python") {
-  const lang = language.toLowerCase();
+function checkCodeSecurity(rawCode = "", language = "python") {
+  const l0 = String(language || "").toLowerCase();
+  const lang = l0 === "c" || l0 === "c++" || l0 === "cpp" ? "cpp" : l0;
+  // Normalise what the compiler will actually see before scanning: C/C++ line splices
+  // (backslash-newline) and Java unicode escapes (decoded before lexing) otherwise hide
+  // tokens from the substring checks below.
+  let code = String(rawCode || "");
+  if (lang === "cpp") code = code.replace(/\\\r?\n/g, "");
+  if (lang === "java") {
+    code = code.replace(/\\u+([0-9a-fA-F]{4})/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+    code = code.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  }
   const lowerCode = code.toLowerCase();
 
   const dangerousTokens = {
@@ -678,6 +820,11 @@ function checkCodeSecurity(code = "", language = "python") {
       "<process.h>",
       "<direct.h>",
       "<io.h>",
+      "<fcntl.h>",
+      "<winsock2.h>",
+      "<winsock.h>",
+      "<ws2tcpip.h>",
+      "<netdb.h>",
       "remove(",
       "rename(",
     ],
@@ -702,7 +849,8 @@ function checkCodeSecurity(code = "", language = "python") {
       /\bfs\s*\.\s*(?:writeFile|unlink|rm|mkdir|appendFile|truncate|chmod|chown)/i,
       /\bimport\s*\(/i,
       /\beval\s*\(/i,
-      /\bFunction\s*\(/i,
+      // Case-sensitive on purpose: the Function constructor, not the `function (` keyword.
+      /\bFunction\s*\(/,
       /\bprocess\s*\.\s*(?:exit|kill|env|binding|mainModule)/i,
     ],
     java: [
@@ -710,6 +858,11 @@ function checkCodeSecurity(code = "", language = "python") {
       /\bProcessBuilder\b/i,
       /\bSystem\s*\.\s*exit/i,
       /\bjava\.lang\.reflect\b/i,
+      // Identifier-level rules: catch wildcard imports (`import java.io.*;` + FileInputStream)
+      // and reflection by string, which the package-name tokens above miss.
+      /\b(?:File|FileReader|FileWriter|FileInputStream|FileOutputStream|RandomAccessFile|FileDescriptor|Files|Paths|FileSystems|FileChannel|ProcessHandle|Socket|ServerSocket|DatagramSocket|SocketChannel|URL|URLConnection|HttpURLConnection|HttpClient|InetAddress|ClassLoader|URLClassLoader|MethodHandles|ScriptEngineManager|JShell)\b/,
+      /\b(?:getenv|getProperty|getProperties|forName|getDeclaredMethod|getDeclaredField|getDeclaredConstructor|setAccessible|loadLibrary|exec)\s*\(/,
+      /\bjava\s*\.\s*(?:nio|net)\b/,
     ],
     cpp: [
       /\bsystem\s*\(/i,
@@ -730,8 +883,10 @@ function checkCodeSecurity(code = "", language = "python") {
   }
 
   const regexes = dangerousRegexes[lang] || [];
+  // Java identifier rules look at code, not at text the program prints ("File not found").
+  const scanned = lang === "java" ? code.replace(/"(?:\\.|[^"\\\n])*"/g, '""') : code;
   for (const regex of regexes) {
-    if (regex.test(code)) {
+    if (regex.test(scanned)) {
       return {
         safe: false,
         reason: `Restricted system pattern detected matching: ${regex.source}`,
@@ -836,8 +991,10 @@ async function runPython(code, input = "") {
         proc = spawn(cmd, [...extraArgs, filePath], {
           cwd: tempDir,
           env: getSafeSubprocessEnv(),
-          timeout: EXECUTION_TIMEOUT_MS,
+          detached: !IS_WIN,
+          windowsHide: true,
         });
+        armWatchdog(proc);
       } catch (spawnErr) {
         return resolve({
           stdout: "",
@@ -865,7 +1022,7 @@ async function runPython(code, input = "") {
           stdout += data.toString();
           if (stdout.length >= MAX_OUTPUT_BYTES) {
             stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n[Output truncated: Exceeded buffer limit]";
-            try { proc.kill(); } catch {}
+            killTree(proc);
           }
         }
       });
@@ -875,7 +1032,7 @@ async function runPython(code, input = "") {
           stderr += data.toString();
           if (stderr.length >= MAX_OUTPUT_BYTES) {
             stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n[Error truncated: Exceeded buffer limit]";
-            try { proc.kill(); } catch {}
+            killTree(proc);
           }
         }
       });
@@ -937,11 +1094,23 @@ function runJavaScript(code, input = "") {
     const filePath = path.join(tempDir, "solution.js");
     fs.writeFileSync(filePath, code, { encoding: "utf8", mode: 0o600 });
 
-    const process = spawn("node", ["--no-addons", "--disallow-code-generation-from-strings", filePath], {
+    // OS-level isolation via the Node permission model when available (Node >= 20): user code can only
+    // read its own temp dir, cannot write files, spawn processes, load workers/addons. Heap is capped.
+    const permFlag = [...(globalThis.process.allowedNodeEnvironmentFlags || [])].includes("--permission")
+      ? "--permission"
+      : [...(globalThis.process.allowedNodeEnvironmentFlags || [])].includes("--experimental-permission")
+        ? "--experimental-permission"
+        : null;
+    const jsArgs = ["--no-addons", "--disallow-code-generation-from-strings", "--max-old-space-size=256"];
+    if (permFlag) jsArgs.push(permFlag, `--allow-fs-read=${tempDir}`);
+    jsArgs.push(filePath);
+    const process = spawn("node", jsArgs, {
       cwd: tempDir,
       env: getSafeSubprocessEnv(),
-      timeout: EXECUTION_TIMEOUT_MS,
+      detached: !IS_WIN,
+      windowsHide: true,
     });
+    armWatchdog(process);
 
     let stdout = "";
     let stderr = "";
@@ -958,7 +1127,7 @@ function runJavaScript(code, input = "") {
         stdout += data.toString();
         if (stdout.length >= MAX_OUTPUT_BYTES) {
           stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n[Output truncated: Exceeded buffer limit]";
-          try { process.kill(); } catch {}
+          killTree(process);
         }
       }
     });
@@ -968,7 +1137,7 @@ function runJavaScript(code, input = "") {
         stderr += data.toString();
         if (stderr.length >= MAX_OUTPUT_BYTES) {
           stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n[Error truncated: Exceeded buffer limit]";
-          try { process.kill(); } catch {}
+          killTree(process);
         }
       }
     });
@@ -1074,7 +1243,8 @@ function runJava(code, input = "") {
 
     execFile("javac", [filePath], { cwd: tempDir, env: getSafeSubprocessEnv(), timeout: COMPILE_TIMEOUT_MS }, (compileErr, _compileStdout, compileStderr) => {
       const rawCompileErr = compileStderr || compileErr?.message || "";
-      if (compileErr || compileStderr) {
+      // Only a non-zero javac exit is a failure; notes/warnings on stderr (e.g. unchecked) are not.
+      if (compileErr) {
         let cleanErr = sanitizeStderr(rawCompileErr, tempDir, `${className}.java`);
         // Offset error line numbers back to student's source code if helper imports were prepended
         if (prependedLines > 0) {
@@ -1101,11 +1271,14 @@ function runJava(code, input = "") {
         });
       }
 
-      const javaProcess = spawn("java", ["-cp", ".", className], {
-        cwd: tempDir,
+      const run = sandboxedCommand("java", ["-Xmx256m", "-cp", ".", className], tempDir);
+      const javaProcess = spawn(run.cmd, run.args, {
+        cwd: run.cwd,
         env: getSafeSubprocessEnv(),
-        timeout: EXECUTION_TIMEOUT_MS,
+        detached: !IS_WIN,
+        windowsHide: true,
       });
+      armWatchdog(javaProcess);
 
       let stdout = "";
       let stderr = "";
@@ -1122,7 +1295,7 @@ function runJava(code, input = "") {
           stdout += data.toString();
           if (stdout.length >= MAX_OUTPUT_BYTES) {
             stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n[Output truncated: Exceeded buffer limit]";
-            try { javaProcess.kill(); } catch {}
+            killTree(javaProcess);
           }
         }
       });
@@ -1132,7 +1305,7 @@ function runJava(code, input = "") {
           stderr += data.toString();
           if (stderr.length >= MAX_OUTPUT_BYTES) {
             stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n[Error truncated: Exceeded buffer limit]";
-            try { javaProcess.kill(); } catch {}
+            killTree(javaProcess);
           }
         }
       });
@@ -1199,15 +1372,18 @@ async function runCpp(code, input = "") {
   const srcPath = path.join(tempDir, "solution.cpp");
   const exePath = path.join(tempDir, process.platform === "win32" ? "solution.exe" : "solution.out");
   fs.writeFileSync(srcPath, code, { encoding: "utf8", mode: 0o600 });
+  const guardPath = await getCppGuardHeaderPath(tempDir);
 
   let compiled = false;
   let lastCompileErr = "";
   let hostMissing = false;
 
+  let compiledWith = null;
   for (const bin of compilerBinaries) {
     const res = await new Promise((resolve) => {
-      execFile(bin, ["-O2", srcPath, "-o", exePath], { cwd: tempDir, env: getSafeSubprocessEnv(), timeout: COMPILE_TIMEOUT_MS }, (err, _stdout, stderr) => {
-        if (err || stderr) {
+      execFile(bin, ["-O2", "-include", guardPath, srcPath, "-o", exePath], { cwd: tempDir, env: getSafeSubprocessEnv(), timeout: COMPILE_TIMEOUT_MS }, (err, _stdout, stderr) => {
+        // Only a non-zero compiler exit is a failure; warnings on stderr are not.
+        if (err) {
           const rawErr = stderr || err?.message || "";
           const isMissing = isHostCompilerMissing(rawErr);
           return resolve({ success: false, err: rawErr, isMissing });
@@ -1218,6 +1394,7 @@ async function runCpp(code, input = "") {
 
     if (res.success) {
       compiled = true;
+      compiledWith = bin;
       break;
     } else {
       lastCompileErr = res.err;
@@ -1232,7 +1409,7 @@ async function runCpp(code, input = "") {
   }
 
   if (!compiled) {
-    const cleanErr = sanitizeStderr(lastCompileErr, tempDir, "solution.cpp");
+    const cleanErr = explainPoisonedIdentifier(sanitizeStderr(lastCompileErr, tempDir, "solution.cpp"));
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
     return {
       stdout: "",
@@ -1245,13 +1422,40 @@ async function runCpp(code, input = "") {
     };
   }
 
+  const spawnOpts = (r) => ({ cwd: r.cwd, env: getSafeSubprocessEnv(), detached: !IS_WIN, windowsHide: true });
+  const run = sandboxedCommand(process.platform === "win32" ? exePath : `./${path.basename(exePath)}`, [], tempDir);
+  let cppProcess;
+  try {
+    try {
+      cppProcess = await spawnFreshBinary(run.cmd, run.args, spawnOpts(run), 8);
+    } catch (firstErr) {
+      // Windows endpoint protection can hold a never-seen executable for tens of seconds while
+      // it is submitted/scanned; the hold is per binary. Relink once (new PE timestamp → new hash).
+      if (!IS_WIN || !compiledWith) throw firstErr;
+      const exe2 = path.join(tempDir, "solution_r.exe");
+      const relinked = await new Promise((resolve) => {
+        execFile(compiledWith, ["-O2", "-include", guardPath, srcPath, "-o", exe2], { cwd: tempDir, env: getSafeSubprocessEnv(), timeout: COMPILE_TIMEOUT_MS }, (err) => resolve(!err));
+      });
+      if (!relinked) throw firstErr;
+      const run2 = sandboxedCommand(exe2, [], tempDir);
+      cppProcess = await spawnFreshBinary(run2.cmd, run2.args, spawnOpts(run2), 8);
+    }
+  } catch (spawnErr) {
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+    return {
+      stdout: "",
+      stderr: `Could not start the compiled program (${spawnErr.code || "spawn error"}). Please run it again.`,
+      exitCode: 1,
+      executionTimeMs: 0,
+      compileError: false,
+      isCompileError: false,
+      hostCompilerMissing: false,
+    };
+  }
+  armWatchdog(cppProcess);
+
   return new Promise((resolve) => {
     const startTime = Date.now();
-    const cppProcess = spawn(process.platform === "win32" ? exePath : `./${path.basename(exePath)}`, [], {
-      cwd: tempDir,
-      env: getSafeSubprocessEnv(),
-      timeout: EXECUTION_TIMEOUT_MS,
-    });
 
     let stdout = "";
     let stderr = "";
@@ -1268,7 +1472,7 @@ async function runCpp(code, input = "") {
         stdout += data.toString();
         if (stdout.length >= MAX_OUTPUT_BYTES) {
           stdout = stdout.slice(0, MAX_OUTPUT_BYTES) + "\n[Output truncated: Exceeded buffer limit]";
-          try { cppProcess.kill(); } catch {}
+          killTree(cppProcess);
         }
       }
     });
@@ -1278,7 +1482,7 @@ async function runCpp(code, input = "") {
         stderr += data.toString();
         if (stderr.length >= MAX_OUTPUT_BYTES) {
           stderr = stderr.slice(0, MAX_OUTPUT_BYTES) + "\n[Error truncated: Exceeded buffer limit]";
-          try { cppProcess.kill(); } catch {}
+          killTree(cppProcess);
         }
       }
     });
@@ -1736,6 +1940,28 @@ Return ONLY raw valid JSON.`;
       temperature: 0.0,
       userId,
     });
+    // The heuristic engine cannot evaluate code: its canned output claimed "passed" for programs
+    // that do not even parse. Without a real model, report honestly that nothing was executed.
+    if (aiService.isHeuristicResult(raw)) {
+      return {
+        success: false,
+        isCompilationError: false,
+        compilationError: false,
+        stdout: "",
+        stderr: "This program uses an operation the code runner does not allow (files, processes, network or environment access), so it was not executed. Read input from stdin and print the answer to stdout.",
+        passedCount: 0,
+        totalCount: testCases.length,
+        testCaseResults: testCases.map((tc, i) => ({
+          testCaseId: tc.id || String(i + 1),
+          input: tc.input,
+          expectedOutput: tc.expectedOutput,
+          actualOutput: "(not executed)",
+          passed: false,
+          status: "Not Executed",
+          executionTimeMs: 0,
+        })),
+      };
+    }
     const parsed = parseJsonSafely(raw?.data || raw);
     if (parsed && Array.isArray(parsed.testCaseResults)) {
       const isCompErr = !!parsed.isCompilationError;

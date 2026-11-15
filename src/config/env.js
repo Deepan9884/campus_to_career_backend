@@ -80,12 +80,22 @@ const env = {
   RESET_TOKEN_SECRET: getVar("RESET_TOKEN_SECRET", true),
   SMTP_HOST: getVar("SMTP_HOST") || "smtp.gmail.com",
   SMTP_PORT: getVar("SMTP_PORT") || "587",
-  SMTP_USER: getVar("SMTP_USER") || "campustocareer25@gmail.com",
-  SMTP_PASS: getVar("SMTP_PASS") || "zjyeqegzjembcjty",
-  SMTP_FROM: getVar("SMTP_FROM") || '"Campus to Career AI" <campustocareer25@gmail.com>',
+  SMTP_USER: getVar("SMTP_USER"),
+  SMTP_PASS: getVar("SMTP_PASS"),
+  SMTP_FROM: getVar("SMTP_FROM"),
   RESEND_API_KEY: getVar("RESEND_API_KEY") || "",
   RESEND_FROM: getVar("RESEND_FROM") || "",
   BREVO_API_KEY: getVar("BREVO_API_KEY") || "",
+  // Express "trust proxy": number of reverse-proxy hops in front of the app
+  // (default 1: one platform load balancer), "false" when the app is exposed
+  // directly, or a comma-separated list of trusted proxy IPs/subnets.
+  TRUST_PROXY: (() => {
+    const raw = (getVar("TRUST_PROXY") || "").trim();
+    if (!raw) return 1;
+    if (/^(false|0|off|no)$/i.test(raw)) return false;
+    if (/^\d+$/.test(raw)) return parseInt(raw, 10);
+    return raw.split(",").map((s) => s.trim()).filter(Boolean);
+  })(),
 };
 
 module.exports = env;

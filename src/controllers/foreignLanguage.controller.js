@@ -60,7 +60,8 @@ const uploadMaterial = asyncHandler(async (req, res) => {
     if (req.file && fs.existsSync(req.file.path)) {
       fs.unlinkSync(req.file.path);
     }
-    throw error;
+    if (error && error.statusCode) throw error;
+    throw new ApiError(422, "The uploaded file could not be read. Please upload a valid PDF, DOCX or TXT file.");
   }
 });
 
@@ -98,6 +99,9 @@ const deleteMaterial = asyncHandler(async (req, res) => {
 
 const chatWithMaterials = asyncHandler(async (req, res) => {
   const { language, message } = req.body;
+  if (typeof message !== "string" || typeof language !== "string") {
+    throw new ApiError(400, "language and message must be strings");
+  }
   if (!language || !message) throw new ApiError(400, "Language and message are required");
 
   const result = await foreignLanguageService.handleLanguageChat(req.user._id, language, message);
@@ -166,7 +170,8 @@ const streamTtsAudio = asyncHandler(async (req, res) => {
     return res.status(200).end(audioBuffer);
   } catch (err) {
     console.error("[TTS Synthesis Error]", err?.message);
-    throw new ApiError(502, `Speech synthesis failed: ${err.message}`);
+    // Upstream details stay in the server log; the client gets a stable message.
+    throw new ApiError(502, "Speech synthesis is temporarily unavailable. Please try again shortly.");
   }
 });
 

@@ -303,7 +303,8 @@ async function generateContent({ prompt, responseSchema, model, feature = "gener
   const safePrompt = validation.sanitized;
 
   // Step 1: Throttle & smooth bursts
-  const throttle = await rateLimiter.process({ feature });
+  const noProvider = !keyPool.poolSize && !env.NVIDIA_API_KEY;
+  const throttle = noProvider ? { allowed: true } : await rateLimiter.process({ feature });
   if (!throttle.allowed && throttle.reason === "RPD_EXCEEDED") {
     // If daily API quota is exhausted, seamlessly serve smart contextual fallback
     console.warn(`[AI] Daily quota reached. Serving smart contextual response for ${feature}`);
@@ -516,7 +517,7 @@ async function generateContent({ prompt, responseSchema, model, feature = "gener
       tokensEstimate: 150,
       isFallback: true,
     };
-    await logUsage({ ...resultMeta, model: "smart-contextual-engine", success: true, tokensEstimate: 150 });
+    await logUsage({ ...resultMeta, model: "smart-contextual-engine", success: true, tokensEstimate: 150, isFallback: true });
     return fallbackResult;
   }
 
@@ -1367,7 +1368,8 @@ async function generateContentStream({ prompt, model, feature = "general", userI
 
   const safePrompt = validation.sanitized;
 
-  const throttle = await rateLimiter.process({ feature });
+  const noProvider = !keyPool.poolSize && !env.NVIDIA_API_KEY;
+  const throttle = noProvider ? { allowed: true } : await rateLimiter.process({ feature });
   if (!throttle.allowed) {
     throw new Error("QUOTA_EXCEEDED");
   }
@@ -1402,8 +1404,17 @@ async function generateContentStream({ prompt, model, feature = "general", userI
   }
 }
 
+/**
+ * True when a generateContent() result came from the built-in heuristic engine rather than a
+ * model provider. Callers must not present such output as AI-generated.
+ */
+function isHeuristicResult(result) {
+  return !result || result.aiProvider === "smart-fallback" || result.model === "smart-contextual-engine";
+}
+
 module.exports = {
   generateContent,
+  isHeuristicResult,
   generateContentStream,
   generateContextualFallback,
   getQuotaStatus: rateLimiter.getQuotaStatus.bind(rateLimiter),

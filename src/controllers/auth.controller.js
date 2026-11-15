@@ -1,5 +1,6 @@
 const jwt = require("jsonwebtoken");
 const bcryptjs = require("bcryptjs");
+const { hashPassword, verifyPassword, isBcryptHash } = require("../utils/passwordHash");
 const crypto = require("crypto");
 const speakeasy = require("speakeasy");
 const qrcode = require("qrcode");
@@ -32,6 +33,9 @@ const { evaluateAndAutoUnblockUser } = require("../services/proctoringBlock.serv
 
 const googleClient = new OAuth2Client(env.GOOGLE_CLIENT_ID);
 
+let _dummyHashPromise = null;
+const getDummyHash = () => (_dummyHashPromise = _dummyHashPromise || hashPassword("timing-equalisation-dummy"));
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
 /* ------------------------------------------------------------------ */
@@ -57,14 +61,21 @@ function ensurePlainName(name, email) {
  * bcrypt has a 72-byte input limit; JWTs exceed this, so we pre-hash with SHA-256.
  */
 async function hashToken(token) {
-  const sha256 = crypto.createHash("sha256").update(token).digest("base64");
-  return bcryptjs.hash(sha256, 10);
+  // Refresh tokens are high-entropy JWTs: a keyed SHA-256 is sufficient and costs microseconds
+  // (bcrypt here doubled the CPU cost of every login/refresh).
+  return "h256$" + crypto.createHmac("sha256", env.JWT_REFRESH_SECRET).update(token).digest("hex");
 }
 
 /**
  * Compare a raw token against a stored hash (SHA-256 + bcrypt).
  */
 async function compareToken(rawToken, storedHash) {
+  if (typeof storedHash === "string" && storedHash.startsWith("h256$")) {
+    const a = Buffer.from(await hashToken(rawToken));
+    const b = Buffer.from(storedHash);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  // legacy bcrypt-hashed tokens issued before this change
   const sha256 = crypto.createHash("sha256").update(rawToken).digest("base64");
   return bcryptjs.compare(sha256, storedHash);
 }
@@ -197,6 +208,8 @@ const login = asyncHandler(async (req, res) => {
       req,
       details: { reason: "User not found" },
     });
+    // Equalise timing with the wrong-password path so response time does not reveal which e-mails exist.
+    await verifyPassword(String(password), await getDummyHash()).catch(() => false);
     throw ApiError.unauthorized("Invalid credentials");
   }
 
@@ -236,6 +249,9 @@ const login = asyncHandler(async (req, res) => {
   }
 
   const isMatch = await user.comparePassword(password);
+  if (isMatch && isBcryptHash(user.password)) {
+    user.password = password; // upgrade legacy bcrypt hash to scrypt on this login (hashed by pre-save)
+  }
   if (!isMatch) {
     user.failedLoginAttempts = (user.failedLoginAttempts || 0) + 1;
     user.lastFailedLogin = new Date();
@@ -363,84 +379,47 @@ const googleLogin = asyncHandler(async (req, res) => {
   const cleanCredential = credential.trim();
   let payload = null;
 
-  // 1. Try googleClient.verifyIdToken if GOOGLE_CLIENT_ID is set
-  if (env.GOOGLE_CLIENT_ID) {
+  // Strict verification. Every accepted path must prove: issued by Google, for OUR client id,
+  // not expired, and with a verified e-mail. Unsigned / locally-decoded tokens are never trusted.
+  const clientId = env.GOOGLE_CLIENT_ID;
+  if (!clientId) {
+    throw ApiError.unauthorized("Google sign-in is not configured");
+  }
+  const audOk = (aud) => aud === clientId;
+  const issOk = (iss) => iss === "accounts.google.com" || iss === "https://accounts.google.com";
+  const emailVerified = (p) => p && (p.email_verified === true || p.email_verified === "true");
+
+  if (cleanCredential.split(".").length === 3) {
+    // ID token (JWT): signature, audience, issuer and expiry are checked by google-auth-library.
     try {
-      const ticket = await googleClient.verifyIdToken({
-        idToken: cleanCredential,
-        audience: env.GOOGLE_CLIENT_ID,
-      });
-      payload = ticket.getPayload();
+      const ticket = await googleClient.verifyIdToken({ idToken: cleanCredential, audience: clientId });
+      const p = ticket.getPayload();
+      if (p && issOk(p.iss) && audOk(p.aud) && emailVerified(p)) payload = p;
     } catch (error) {
-      // Failed verifyIdToken (could be different client_id, expired, or access_token)
+      // rejected below
     }
-  }
-
-  // 2. Try official Google tokeninfo endpoint with id_token (Verifies JWT signature against Google's public certificates)
-  if (!payload && cleanCredential.includes(".")) {
+  } else {
+    // OAuth2 access token: ask Google who it was issued to and require OUR client id.
     try {
-      const tokenInfoRes = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(cleanCredential)}`
-      );
-      if (tokenInfoRes.ok) {
-        payload = await tokenInfoRes.json();
-      }
-    } catch (e) {}
-  }
-
-  // 3. Try official Google tokeninfo endpoint with access_token (if client sent an OAuth2 access_token)
-  if (!payload) {
-    try {
-      const tokenInfoRes = await fetch(
+      const infoRes = await fetch(
         `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(cleanCredential)}`
       );
-      if (tokenInfoRes.ok) {
-        payload = await tokenInfoRes.json();
-      }
-    } catch (e) {}
-  }
-
-  // 4. Try Google UserInfo v3 endpoint (Bearer token)
-  if (!payload) {
-    try {
-      const userInfoRes = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-        headers: { Authorization: `Bearer ${cleanCredential}` },
-      });
-      if (userInfoRes.ok) {
-        payload = await userInfoRes.json();
-      }
-    } catch (e) {}
-  }
-
-  // 5. Try OpenID Connect userinfo endpoint
-  if (!payload) {
-    try {
-      const oidcRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
-        headers: { Authorization: `Bearer ${cleanCredential}` },
-      });
-      if (oidcRes.ok) {
-        payload = await oidcRes.json();
-      }
-    } catch (e) {}
-  }
-
-  // 6. JWT decode fallback if it's an authentic Google-issued JWT
-  if (!payload && cleanCredential.includes(".")) {
-    try {
-      const decoded = jwt.decode(cleanCredential);
-      if (
-        decoded &&
-        (decoded.iss === "accounts.google.com" || decoded.iss === "https://accounts.google.com") &&
-        decoded.email &&
-        decoded.sub
-      ) {
-        // Ensure not expired
-        const nowSec = Math.floor(Date.now() / 1000);
-        if (!decoded.exp || decoded.exp > nowSec - 300) {
-          payload = decoded;
+      if (infoRes.ok) {
+        const info = await infoRes.json();
+        const expiresOk = info.expires_in === undefined || Number(info.expires_in) > 0;
+        if ((audOk(info.aud) || audOk(info.azp)) && expiresOk) {
+          const uRes = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+            headers: { Authorization: `Bearer ${cleanCredential}` },
+          });
+          if (uRes.ok) {
+            const u = await uRes.json();
+            if (u && u.sub && u.email && emailVerified(u)) payload = u;
+          }
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      // rejected below
+    }
   }
 
   const googleId = payload?.sub || payload?.id || payload?.user_id;
@@ -450,7 +429,7 @@ const googleLogin = asyncHandler(async (req, res) => {
 
   // Validate required identity fields
   if (!googleId || !rawEmail) {
-    console.error("[Google Auth Error] Verification failed. Payload received:", payload);
+    console.error("[Google Auth Error] Verification failed");
     throw ApiError.unauthorized("Google authentication token verification failed. Please try logging in again.");
   }
 
@@ -786,52 +765,20 @@ const refreshToken = asyncHandler(async (req, res) => {
 
   const currentVersion = user.refreshTokenVersion || 0;
 
-  // Atomic compare-and-swap
+  // Atomic compare-and-swap on both the version and the stored hash: a refresh
+  // token is strictly single-use, so of N concurrent requests presenting the same
+  // token exactly one wins. Browser tabs that share the cookie serialise their
+  // refreshes client-side (Web Locks), so they never race each other here.
   const updatedUser = await User.findOneAndUpdate(
-    { _id: userId, refreshTokenVersion: currentVersion },
+    { _id: userId, refreshTokenVersion: currentVersion, refreshToken: user.refreshToken },
     {
-      // Stash the superseded hash for a short single-use grace window so a
-      // concurrent refresh from another tab/app doesn't nuke that session.
-      $set: {
-        refreshToken: newHash,
-        previousRefreshToken: user.refreshToken,
-        previousRefreshExpires: new Date(Date.now() + 60 * 1000),
-      },
+      $set: { refreshToken: newHash, previousRefreshToken: null, previousRefreshExpires: null },
       $inc: { refreshTokenVersion: 1 },
     },
     { new: true },
   );
 
-  // CAS failure: either a concurrent rotation just won the race, or the token
-  // is being replayed. Distinguish via the single-use grace slot.
   if (!updatedUser) {
-    const fresh = await User.findById(userId).select(
-      "+refreshTokenVersion +previousRefreshToken +previousRefreshExpires"
-    );
-    const inGrace =
-      fresh &&
-      fresh.previousRefreshToken &&
-      fresh.previousRefreshExpires &&
-      fresh.previousRefreshExpires > new Date() &&
-      (await compareToken(rawToken, fresh.previousRefreshToken));
-
-    if (inGrace) {
-      // Legit race: rotate once more from current state and burn the grace slot.
-      const graceVersion = fresh.refreshTokenVersion || 0;
-      const graceRotated = await User.findOneAndUpdate(
-        { _id: userId, refreshTokenVersion: graceVersion },
-        {
-          $set: { refreshToken: newHash, previousRefreshToken: null, previousRefreshExpires: null },
-          $inc: { refreshTokenVersion: 1 },
-        },
-        { new: true }
-      );
-      if (graceRotated) {
-        console.warn(`[Auth] Refresh race absorbed via grace window (user ${userId})`);
-        setRefreshTokenCookie(res, newRefreshToken);
-        return ApiResponse.success({ accessToken: newAccessToken }).send(res);
-      }
-    }
     throw ApiError.unauthorized("Invalid or already-used refresh token");
   }
 
@@ -1458,12 +1405,14 @@ const deleteAccount = asyncHandler(async (req, res) => {
   const { encrypt } = require("../services/encryption.service");
 
   // Step 1: Anonymize user data (don't hard delete to preserve referential integrity)
+  // googleId/githubId are UNIQUE SPARSE indexes: sparse skips *missing* fields but not null,
+  // so they must be $unset (setting null made every deletion after the first fail with E11000).
   await User.findByIdAndUpdate(userId, {
+    $unset: { googleId: 1, githubId: 1 },
+    $set: {
     name: encrypt("Deleted User"),
     email: `deleted_${userId}@deleted.campustocareer.ai`,
     password: crypto.randomBytes(32).toString("hex") + "Aa1!",
-    googleId: null,
-    githubId: null,
     githubUsername: "",
     linkedinUrl: "",
     bio: "",
@@ -1487,6 +1436,7 @@ const deleteAccount = asyncHandler(async (req, res) => {
     isDeleted: true,
     deletedAt: new Date(),
     authProvider: "deleted"
+    },
   });
 
   // Step 2: Remove from mentor's mentee list

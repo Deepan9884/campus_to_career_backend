@@ -95,18 +95,22 @@ function hasExcessiveRepetition(input, isCodeAnalysis = false) {
   const charRepeatMatch = input.match(/(.)\1{50,}/);
   if (charRepeatMatch) return true;
 
-  // Check for repeated words (more lenient for code analysis)
-  const threshold = isCodeAnalysis ? 100 : 20; // Allow more repetition in code
-  const words = input.split(/\s+/);
+  // Check for repeated words. Assembled prompts (instructions + study materials + chat
+  // history) legitimately repeat words dozens of times, so a fixed count blocked normal
+  // tutor chats. Flag only when one word dominates the text (repetition spam / token
+  // flooding) or is repeated an absurd number of times.
+  const words = input.split(/\s+/).filter((w) => w.length > 3);
+  if (words.length === 0) return false;
+  const minCount = isCodeAnalysis ? 100 : 20;
+  const hardCap = isCodeAnalysis ? 2000 : 400;
   const wordCounts = {};
+  let top = 0;
   for (const word of words) {
-    if (word.length > 3) {
-      wordCounts[word] = (wordCounts[word] || 0) + 1;
-      if (wordCounts[word] > threshold) return true;
-    }
+    const c = (wordCounts[word] = (wordCounts[word] || 0) + 1);
+    if (c > top) top = c;
   }
-
-  return false;
+  if (top > hardCap) return true;
+  return top > minCount && top / words.length > 0.25;
 }
 
 /**

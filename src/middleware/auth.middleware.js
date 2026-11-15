@@ -81,6 +81,10 @@ const verifyJWT = async (req, _res, next) => {
 
     // decoded may contain _id (our custom claim) or sub (standard JWT claim).
     // We support both for backward compatibility.
+    // Single-purpose tokens (e.g. SSE stream tickets) must never authenticate normal API calls.
+    if (decoded.purpose) {
+      throw ApiError.unauthorized("Invalid token");
+    }
     const userId = decoded._id || decoded.sub;
     if (!userId) {
       throw ApiError.unauthorized("Invalid token payload");

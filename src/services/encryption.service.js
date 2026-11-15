@@ -51,8 +51,30 @@ function getEncryptionKey() {
  * @param {Buffer} salt
  * @returns {Buffer}
  */
+// PBKDF2 with 100k iterations costs tens of ms of blocking CPU. Every ciphertext carries its own salt, so the
+// same stored value (e.g. a user's name) is decrypted again on every login/lookup: memoise the derived key per
+// (master key, salt) in a bounded LRU so repeat reads are free. Ciphertext format is unchanged.
+const KEY_CACHE_MAX = 5000;
+const keyCache = new Map();
+// Salt length selects the KDF so the ciphertext format stays identical and old data stays readable:
+//   64-byte salt (legacy) -> PBKDF2-100k (slow, memoised below)
+//   32-byte salt (new)    -> HKDF-SHA256 (the master key is already 256 bits of entropy; stretching adds nothing)
+const FAST_SALT_LENGTH = 32;
 function deriveKey(password, salt) {
-  return crypto.pbkdf2Sync(password, salt, ITERATIONS, KEY_LENGTH, "sha256");
+  if (salt.length === FAST_SALT_LENGTH) {
+    return Buffer.from(crypto.hkdfSync("sha256", password, salt, "c2c-pii-field-key", KEY_LENGTH));
+  }
+  const ck = crypto.createHash("sha256").update(password).update(salt).digest("hex");
+  const hit = keyCache.get(ck);
+  if (hit) {
+    keyCache.delete(ck);
+    keyCache.set(ck, hit); // refresh LRU position
+    return hit;
+  }
+  const key = crypto.pbkdf2Sync(password, salt, ITERATIONS, KEY_LENGTH, "sha256");
+  keyCache.set(ck, key);
+  if (keyCache.size > KEY_CACHE_MAX) keyCache.delete(keyCache.keys().next().value);
+  return key;
 }
 
 /**
@@ -74,7 +96,7 @@ function encrypt(text, keyVersion = CURRENT_KEY_VERSION) {
       throw new Error(`Encryption key version ${keyVersion} not found`);
     }
     
-    const salt = crypto.randomBytes(SALT_LENGTH);
+    const salt = crypto.randomBytes(FAST_SALT_LENGTH);
     const key = deriveKey(masterKey, salt);
     const iv = crypto.randomBytes(IV_LENGTH);
 

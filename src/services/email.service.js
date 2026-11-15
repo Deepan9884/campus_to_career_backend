@@ -8,8 +8,8 @@ let devMode = false;
 function initEmailService() {
   const host = env.SMTP_HOST || "smtp.gmail.com";
   const port = env.SMTP_PORT || "587";
-  const user = env.SMTP_USER || "campustocareer25@gmail.com";
-  const pass = env.SMTP_PASS || "zjyeqegzjembcjty";
+  const user = env.SMTP_USER || "";
+  const pass = env.SMTP_PASS || "";
 
   if (!user || !pass) {
     devMode = true;
@@ -79,7 +79,7 @@ function parseUserAgent(ua = "") {
  * Formats a clean sender address and anti-spam deliverability headers.
  */
 function getMailOptions({ to, subject, html, text, customHeaders = {} }) {
-  const senderEmail = env.SMTP_USER || "campustocareer25@gmail.com";
+  const senderEmail = env.SMTP_USER || "";
   let from = env.SMTP_FROM || `"Campus to Career AI" <${senderEmail}>`;
 
   if (typeof from === "string") {
@@ -116,7 +116,7 @@ function getMailOptions({ to, subject, html, text, customHeaders = {} }) {
  * 3. Nodemailer SMTP  — localhost & environments with open SMTP ports
  */
 async function sendMailPayload(opts) {
-  const SENDER_EMAIL = env.SMTP_USER || "campustocareer25@gmail.com";
+  const SENDER_EMAIL = env.SMTP_USER || "";
   const SENDER_NAME  = "Campus to Career AI";
 
   // 1. Resend HTTP API — works immediately (free tier only allows from onboarding@resend.dev)
@@ -215,8 +215,8 @@ async function sendMailPayload(opts) {
           port: 587,
           secure: false,
           auth: {
-            user: env.SMTP_USER || "campustocareer25@gmail.com",
-            pass: env.SMTP_PASS || "zjyeqegzjembcjty",
+            user: env.SMTP_USER || "",
+            pass: env.SMTP_PASS || "",
           },
           tls: { rejectUnauthorized: false },
           connectionTimeout: 8000,

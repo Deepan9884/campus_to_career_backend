@@ -29,6 +29,8 @@ const {
 const aiCostController = require("../controllers/aiCost.controller");
 const batchController = require("../controllers/batch.controller");
 
+const { stripHtmlBody } = require("../middleware/stripHtml.middleware");
+
 const router = Router();
 
 // Prompt injection defense middleware for AI features
@@ -57,6 +59,7 @@ router.get("/cohort/export-csv", exportStudentsCohortCsv);
 // Mutation endpoints with cache invalidation
 router.post(
   "/students/:studentId/feedback",
+  stripHtmlBody(["note", "message", "feedback"]),
   invalidateCache({ patterns: ["admin:student-detail:*", "admin:students:*"] }),
   sendStudentFeedback
 );

@@ -40,6 +40,9 @@ const getAvailableRoles = asyncHandler(async (_req, res) => {
 
 const addSkill = asyncHandler(async (req, res) => {
   const { name, level } = req.body;
+  if (typeof name !== "string" || typeof level !== "string") {
+    throw ApiError.badRequest("name and level must be strings");
+  }
 
   const existing = await UserSkill.findOne({
     user: req.user._id,
@@ -377,6 +380,9 @@ const getGapById = asyncHandler(async (req, res) => {
 
 const deleteGapAnalysis = asyncHandler(async (req, res) => {
   const analysis = await SkillGapAnalysis.findById(req.params.id);
+  if (!analysis || analysis.user.toString() !== req.user._id.toString()) {
+    throw ApiError.notFound("Analysis not found");
+  }
 
   await SkillGapAnalysis.findByIdAndDelete(req.params.id);
   return ApiResponse.success(null, "Analysis deleted").send(res);

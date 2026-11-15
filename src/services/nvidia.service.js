@@ -93,6 +93,12 @@ async function callNemotron({ prompt, responseSchema, model, temperature = 0.2, 
         temperature: responseSchema ? 0.1 : temperature,
         top_p: 0.7,
         max_tokens: maxTokens,
+        // Nemotron 3.x are reasoning models: with thinking on, hidden reasoning consumes the
+        // token budget and the visible answer comes back EMPTY for long prompts (every call then
+        // fell through to the heuristic). Off by default; NVIDIA_REASONING=on re-enables it.
+        ...(String(process.env.NVIDIA_REASONING || '').toLowerCase() === 'on'
+          ? {}
+          : { chat_template_kwargs: { enable_thinking: false, thinking: false } }),
       }),
       signal: controller.signal,
     });
@@ -112,6 +118,11 @@ async function callNemotron({ prompt, responseSchema, model, temperature = 0.2, 
 
     const json = await res.json();
     const rawContent = json?.choices?.[0]?.message?.content || '';
+    if (!rawContent.trim()) {
+      const reason = json?.choices?.[0]?.finish_reason || 'empty';
+      console.warn(`[NVIDIA Nemotron] Empty completion (finish_reason=${reason}, tokens=${json?.usage?.total_tokens ?? '?'})`);
+      return { success: false, errorType: 'EMPTY_COMPLETION', message: `NVIDIA returned no content (${reason})`, retryable: reason === 'length' };
+    }
     const totalTokens = json?.usage?.total_tokens || null;
 
     let parsedData = null;

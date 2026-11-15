@@ -9,6 +9,10 @@ const ApiError = require("../utils/ApiError");
 const ApiResponse = require("../utils/ApiResponse");
 const { createDefaultChecklist } = require("../utils/defaultChecklist");
 
+function escapeRegex(str) {
+  return String(str == null ? "" : str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * Builds live real coding stats map for a student by querying CodingProfile collection.
  */
@@ -486,7 +490,7 @@ const getAdminSuperDreamCohort = asyncHandler(async (req, res) => {
     await User.findByIdAndUpdate(req.user._id, { $set: { role: "mentor" } });
   }
 
-  const nonStudentRoles = ["admin", "faculty", "hod", "ADMIN", "FACULTY", "HOD", "staff", "STAFF"];
+  const nonStudentRoles = ["admin", "mentor", "faculty", "hod", "ADMIN", "FACULTY", "HOD", "staff", "STAFF"];
 
   // Fetch all assigned mentee IDs for the mentor
   const rawMenteeIds = (currentUser?.mentees || [])
@@ -704,7 +708,7 @@ const assignSuperDreamMentee = asyncHandler(async (req, res) => {
     throw ApiError.badRequest("You cannot assign yourself as your own mentee. Please select a registered student account.");
   }
 
-  const nonStudentRoles = ["admin", "faculty", "hod", "ADMIN", "FACULTY", "HOD", "staff", "STAFF"];
+  const nonStudentRoles = ["admin", "mentor", "faculty", "hod", "ADMIN", "FACULTY", "HOD", "staff", "STAFF"];
   if (student.role && nonStudentRoles.includes(student.role)) {
     throw ApiError.badRequest("Selected account is an administrative/faculty account and cannot be assigned as a mentee.");
   }
@@ -778,7 +782,7 @@ const unassignSuperDreamMentee = asyncHandler(async (req, res) => {
 
   // 2. Atomically clear assigned mentor from student without triggering password validation
   await User.findByIdAndUpdate(student._id, {
-    $unset: { assignedMentor: 1, "profile.facultyMentor": 1 },
+    $unset: { "profile.facultyMentor": 1 },
     $set: { assignedMentor: null },
   });
 
@@ -800,7 +804,7 @@ const getAdminStudentSuperDream = asyncHandler(async (req, res) => {
     throw ApiError.notFound("Student not found");
   }
 
-  const nonStudentRoles = ["admin", "faculty", "hod", "ADMIN", "FACULTY", "HOD", "staff", "STAFF"];
+  const nonStudentRoles = ["admin", "mentor", "faculty", "hod", "ADMIN", "FACULTY", "HOD", "staff", "STAFF"];
   if (studentUser._id.toString() === req.user._id.toString() || (studentUser.role && nonStudentRoles.includes(studentUser.role))) {
     throw ApiError.badRequest("Selected user profile is not a registered student candidate.");
   }

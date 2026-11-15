@@ -838,7 +838,7 @@ const removeMentee = asyncHandler(async (req, res) => {
   // 2. Clear assignedMentor on student record if assigned to this mentor or if caller is admin
   if (mongoose.Types.ObjectId.isValid(studentId)) {
     await User.findByIdAndUpdate(studentId, {
-      $unset: { assignedMentor: 1, "profile.facultyMentor": 1 },
+      $unset: { "profile.facultyMentor": 1 },
       $set: { assignedMentor: null },
     });
   }

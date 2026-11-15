@@ -2,6 +2,7 @@ const { Router } = require("express");
 const rateLimit = require("express-rate-limit");
 
 const verifyJWT = require("../middleware/auth.middleware");
+const { stripHtmlBody } = require("../middleware/stripHtml.middleware");
 const validateZod = require("../middleware/validateZod.middleware");
 const { validatePasswordMiddleware } = require("../utils/passwordValidator");
 const authController = require("../controllers/auth.controller");
@@ -19,8 +20,26 @@ const router = Router();
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30, // Brute-force protection for login attempts
+  skipSuccessfulRequests: true, // only failed attempts count: a class of students on one campus IP must not lock each other out
   standardHeaders: true,
   legacyHeaders: false,
+  message: { success: false, message: "Too many login attempts, please try again later" },
+});
+
+// Per-ACCOUNT failed-login limiter. The IP limiter above can be evaded by an
+// attacker who rotates source addresses (botnets, or X-Forwarded-For when the
+// app is reachable without the trusted proxy in front). Keying on the target
+// email bounds guessing against any single account regardless of source IP.
+const normalizeLoginEmail = (req) =>
+  typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+const accountLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => !normalizeLoginEmail(req),
+  keyGenerator: (req) => `acct:${normalizeLoginEmail(req)}`,
   message: { success: false, message: "Too many login attempts, please try again later" },
 });
 
@@ -63,7 +82,7 @@ const verifyResetTokenLimiter = rateLimit({
 
 router.post("/register", registerLimiter, validatePasswordMiddleware('password'), validateZod(registerSchema), authController.register);
 
-router.post("/login", loginLimiter, validateZod(loginSchema), authController.login);
+router.post("/login", loginLimiter, validateZod(loginSchema), accountLoginLimiter, authController.login);
 
 router.post("/2fa/login", loginLimiter, authController.login2FA);
 
@@ -93,7 +112,7 @@ router.post("/logout", verifyJWT, authController.logout);
 
 router.get("/me", verifyJWT, authController.getMe);
 
-router.patch("/me", verifyJWT, validateZod(updateProfileSchema), authController.updateProfile);
+router.patch("/me", verifyJWT, stripHtmlBody(["name","bio","location","targetRole","department","batch","registerNumber","facultyMentor","githubUsername","linkedinUrl"]), validateZod(updateProfileSchema), authController.updateProfile);
 
 router.patch(
   "/me/preferences",

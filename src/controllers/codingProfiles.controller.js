@@ -4,17 +4,7 @@ const problemBank = require("../utils/problemBank");
 const ApiError = require("../utils/ApiError");
 const ApiResponse = require("../utils/ApiResponse");
 
-const { fetchLeetCodeStats } = require("../services/coding/leetcode.service");
-const { fetchCodeChefStats } = require("../services/coding/codechef.service");
-const { fetchHackerRankStats } = require("../services/coding/hackerrank.service");
-const { fetchGfgStats } = require("../services/coding/gfg.service");
-
-const PLATFORM_TO_FETCHER = {
-    leetcode: fetchLeetCodeStats,
-    codechef: fetchCodeChefStats,
-    hackerrank: fetchHackerRankStats,
-    gfg: fetchGfgStats,
-};
+const { PLATFORM_TO_FETCHER } = require("../services/coding/fetchers");
 
 function parseUsernameFromUrl(platform, profileUrl) {
     let url = String(profileUrl || "").trim();
@@ -108,7 +98,9 @@ async function getOrFetch(platform, userId, profileUrl, username, forceRefresh) 
 
 const upsertProfile = async (req, res) => {
     const { platform, profileUrl } = req.body;
-    if (!platform || !profileUrl) throw ApiError.badRequest("platform and profileUrl are required");
+    if (typeof platform !== "string" || typeof profileUrl !== "string" || !platform.trim() || !profileUrl.trim()) {
+        throw ApiError.badRequest("platform and profileUrl are required");
+    }
 
     const username = parseUsernameFromUrl(platform, profileUrl);
 

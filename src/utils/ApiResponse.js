@@ -4,10 +4,33 @@
  * Uniform success envelope for every JSON response in the Campus to Career API.
  */
 
+// Internal auth/lockout bookkeeping must never reach API clients, whichever controller serialises a user.
+const INTERNAL_KEYS = new Set([
+  "refreshTokenVersion",
+  "failedLoginAttempts",
+  "lockUntil",
+  "previousRefreshToken",
+  "previousRefreshExpires",
+  "emailVerificationToken",
+  "emailVerificationExpires",
+  "twoFactorSecret",
+  "refreshToken",
+  "resetPasswordToken",
+]);
+
+function scrubInternal(data) {
+  if (data === null || typeof data !== "object") return data;
+  try {
+    return JSON.parse(JSON.stringify(data, (k, v) => (INTERNAL_KEYS.has(k) ? undefined : v)));
+  } catch {
+    return data;
+  }
+}
+
 class ApiResponse {
   constructor(statusCode, data, message = "Success") {
     this.statusCode = statusCode;
-    this.data = data;
+    this.data = scrubInternal(data);
     this.message = message;
     this.success = statusCode >= 200 && statusCode < 300;
   }

@@ -5,6 +5,8 @@ const env = require("./env");
 dns.setServers(["8.8.8.8", "1.1.1.1"]);
 
 mongoose.set("strictQuery", true);
+// Fail fast (503 via the error handler) instead of hanging ~10s when the database is unreachable.
+mongoose.set("bufferTimeoutMS", 3000);
 
 let dbStatus = {
   state: "disconnected",
@@ -83,43 +85,35 @@ async function autoSeedIfEmpty() {
       }
     }
 
-    // Ensure designated administrator user is present and active
-    const adminEmail = "s.saranya@eec.srmrmp.edu.in".toLowerCase().trim();
-    const existingAdmin = await User.findOne({ email: adminEmail }).select("+password");
-    const hashedPassword = await bcryptjs.hash("123456", 10);
-    if (!existingAdmin) {
-      console.log(`[db] Initializing designated administrator account: ${adminEmail}`);
-      const newAdmin = new User({
-        name: "S. Saranya",
-        email: adminEmail,
-        password: hashedPassword,
-        role: "admin",
-        authProvider: "local",
-        isEmailVerified: true,
-        welcomeEmailSent: true,
-      });
-      await newAdmin.save();
-      console.log(`[db] Admin user ${adminEmail} initialized successfully.`);
-    } else if (existingAdmin.role !== "admin") {
-      console.log(`[db] Elevating ${adminEmail} to admin role...`);
-      existingAdmin.role = "admin";
-      existingAdmin.password = hashedPassword;
-      existingAdmin.authProvider = "local";
-      existingAdmin.failedLoginAttempts = 0;
-      existingAdmin.lockUntil = null;
-      await existingAdmin.save();
-      console.log(`[db] ${adminEmail} role elevated to admin.`);
-    } else {
-      // Ensure credentials and login lockout status
-      existingAdmin.password = hashedPassword;
-      existingAdmin.authProvider = "local";
-      existingAdmin.failedLoginAttempts = 0;
-      existingAdmin.lockUntil = null;
-      await existingAdmin.save();
+    // Optional one-time admin bootstrap. No credentials live in the code: both values must be
+    // supplied through the environment, and an existing account is NEVER modified.
+    const adminEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || "").toLowerCase().trim();
+    const adminPassword = process.env.ADMIN_BOOTSTRAP_PASSWORD || "";
+    if (adminEmail && adminPassword) {
+      const adminExists = await User.exists({ role: "admin" });
+      const emailTaken = await User.exists({ email: adminEmail });
+      if (!adminExists && !emailTaken) {
+        await new User({
+          name: process.env.ADMIN_BOOTSTRAP_NAME || "Administrator",
+          email: adminEmail,
+          password: adminPassword, // hashed by the model pre-save hook
+          role: "admin",
+          authProvider: "local",
+          isEmailVerified: true,
+          welcomeEmailSent: true,
+        }).save();
+        console.log("[db] Bootstrap administrator created from environment configuration.");
+      }
     }
   } catch (err) {
     console.warn("[db] Auto-seed non-fatal note:", err.message);
   }
+
+  // Non-blocking data upkeep: lookup keys for encrypted GitHub usernames.
+  require("../models/User.model")
+    .backfillGithubUsernameKeys()
+    .then((n) => n && console.log(`[db] Backfilled GitHub username lookup keys for ${n} users`))
+    .catch((e) => console.warn("[db] GitHub username key backfill skipped:", e.message));
 }
 
 const connectDB = async () => {
@@ -152,7 +146,7 @@ const connectDB = async () => {
     try {
       console.log(`[db] Connecting to MongoDB (attempt ${attempt}/${maxRetries})...`);
       const conn = await mongoose.connect(env.MONGODB_URI, {
-        serverSelectionTimeoutMS: 15000,
+        serverSelectionTimeoutMS: 5000,
         connectTimeoutMS: 20000,
         socketTimeoutMS: 45000,
         maxPoolSize: 50, // Maximum number of connections in the pool
