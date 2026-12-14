@@ -9,6 +9,7 @@ const notificationService = require("../services/notification.service");
 const activityLogService = require("../services/activityLog.service");
 const badgeService = require("../services/badge.service");
 const queueService = require("../services/queue.service");
+const { keyPool, modelFallbackList } = require("../config/gemini");
 const { validateFileMagicBytes } = require("../utils/fileValidation");
 const { sanitizePromptInput } = require("../utils/promptSanitizer");
 const { buildAnalysisPrompt } = require("../utils/resumeAnalysisPrompt");
@@ -49,13 +50,70 @@ function extractPdfText(filePath) {
 }
 
 /**
+ * Fallback PDF text extraction using Gemini multimodal (handles scanned/image/Canva PDFs).
+ */
+async function extractPdfTextWithGemini(filePath) {
+  const clientEntry = keyPool.getClient();
+  if (!clientEntry) return "";
+
+  const base64Data = fs.readFileSync(filePath).toString("base64");
+  const modelsToTry = modelFallbackList && modelFallbackList.length > 0 ? modelFallbackList : ["gemini-3.6-flash"];
+
+  for (const model of modelsToTry.slice(0, 2)) {
+    try {
+      const response = await clientEntry.client.models.generateContent({
+        model,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "application/pdf",
+                  data: base64Data,
+                },
+              },
+              {
+                text: "Extract all readable text from this resume PDF verbatim, preserving headings, bullet points, dates, skills, projects, and experience. Output only the extracted plain text without commentary.",
+              },
+            ],
+          },
+        ],
+      });
+      keyPool.reportSuccess(clientEntry);
+      const text =
+        response?.text ||
+        response?.candidates?.[0]?.content?.parts?.map((p) => p?.text || "").join("\n") ||
+        "";
+      if (text.trim().length >= 100) {
+        return text.trim();
+      }
+    } catch (err) {
+      console.warn(`[Resume OCR] Gemini PDF extraction failed on ${model}:`, err?.message || err);
+      keyPool.reportError(clientEntry, String(err?.message || "").includes("429"));
+    }
+  }
+  return "";
+}
+
+/**
  * Extract text from a file on disk.
  * Returns the extracted string, or throws if extraction fails / text too short.
  */
 async function extractTextFromFile(filePath, ext) {
-  let text;
+  let text = "";
   if (ext === ".pdf") {
-    text = await extractPdfText(filePath);
+    try {
+      text = await extractPdfText(filePath);
+    } catch (pdfErr) {
+      console.warn("[Resume Parse] pdf2json failed, trying Gemini PDF fallback:", pdfErr?.message || pdfErr);
+    }
+    if ((text || "").trim().length < 100) {
+      const ocrText = await extractPdfTextWithGemini(filePath);
+      if (ocrText.length >= 100) {
+        text = ocrText;
+      }
+    }
   } else if (ext === ".docx") {
     const buffer = fs.readFileSync(filePath);
     const result = await mammoth.extractRawText({ buffer });
