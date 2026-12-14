@@ -14,7 +14,10 @@ const resumeSchema = new mongoose.Schema(
     },
     extractedText: {
       type: String,
-      required: true,
+      default: "",
+      required: function () {
+        return this.status !== "failed";
+      },
     },
     // "fallback" = built-in heuristic estimate (AI unavailable), NOT a real model evaluation
     analysisMode: { type: String, enum: ["ai", "fallback"], default: "ai" },
